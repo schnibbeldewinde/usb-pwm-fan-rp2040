@@ -19,32 +19,41 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
+    strategy:
+      matrix:
+        include:
+          - board: waveshare_rp2040_zero
+            fqbn: rp2040:rp2040:waveshare_rp2040_zero
+          - board: generic
+            fqbn: rp2040:rp2040:generic
+
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
-      - uses: actions/cache@v3
+      - name: Install arduino-cli
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install RP2040 board package
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config set board_manager.additional_urls https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
+          arduino-cli core update-index
+          arduino-cli core install rp2040:rp2040
+
+      - name: Install required libraries
+        run: |
+          arduino-cli lib install "Adafruit TinyUSB Library"
+          arduino-cli lib install "Adafruit NeoPixel"
+
+      - name: Build firmware (${{ matrix.fqbn }})
+        run: |
+          arduino-cli compile \
+            --fqbn "${{ matrix.fqbn }}:usbstack=tinyusb" \
+            --export-binaries \
+            firmware/UsbPwmFan
+
+      - uses: actions/upload-artifact@v4
         with:
-          path: |
-            ~/.cache/pip
-            ~/.platformio/.cache
-          key: ${{ runner.os }}-pio
-
-      - uses: actions/setup-python@v4
-        with:
-          python-version: '3.10'
-
-      - name: Install PlatformIO Core
-        run: pip install --upgrade platformio
-
-      - name: Build PlatformIO project
-        run: pio run -v
-        working-directory: ./firmware
-
-      - uses: actions/upload-artifact@v3
-        with:
-          name: firmware
-          path: |
-            ./firmware/.pio/build/beetle/firmware.hex
-            ./firmware/.pio/build/leonardo/firmware.hex
-            ./firmware/.pio/build/promicro16/firmware.hex
+          name: firmware-${{ matrix.board }}
+          path: firmware/UsbPwmFan/build/**/*.uf2
           retention-days: 7

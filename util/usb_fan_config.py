@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Configuration and status reporting for USB PWM fan devices.
 
-See https://github.com/sparky8512/usb-pwm-fan for more detail.
+See https://github.com/schnibbeldewinde/usb-pwm-fan-rp2040 for more detail.
 """
 
 import abc
@@ -25,7 +25,7 @@ except ModuleNotFoundError:
     except ModuleNotFoundError:
         sys.exit("Must install libusb-package and/or pyusb packages")
 
-import atmega32u4_upload
+import rp2040_upload
 
 DESCRIPTOR_TYPE_BOS = 0x0f
 DESCRIPTOR_TYPE_DEVICE_CAPABILITY = 0x10
@@ -316,7 +316,7 @@ def write_register_command(dev, opts):
 
 def read_register_command(dev, opts):
     if opts.register == REGISTER_SERIAL_NUMBER:
-        buflen = 20
+        buflen = 16
     else:
         buflen = 2
     print(dev.read_register(opts.register, buflen))
@@ -324,7 +324,7 @@ def read_register_command(dev, opts):
 
 def upload_command(dev, opts):
     reboot = FanDeviceRebooter(dev)
-    atmega32u4_upload.upload_firmware(opts, reboot)
+    rp2040_upload.upload_firmware(opts, reboot)
 
 
 def parse_args():
@@ -387,7 +387,7 @@ def parse_args():
     subparser.set_defaults(command_func=read_register_command, header=True, version_check=False)
 
     subparser = command_parsers.add_parser("upload", help="Upload firmware to device")
-    atmega32u4_upload.argparse_core_args(subparser)
+    rp2040_upload.argparse_core_args(subparser)
     subparser.set_defaults(command_func=upload_command, header=False, version_check=False)
 
     opts = parser.parse_args()
@@ -411,7 +411,7 @@ def parse_args():
         except ValueError:
             parser.error("Register {} requires an int value".format(opts.register))
     if opts.command_func == upload_command:  # pylint: disable=comparison-with-callable
-        atmega32u4_upload.check_core_args(opts, parser.error)
+        rp2040_upload.check_core_args(opts, parser.error)
 
     return opts
 

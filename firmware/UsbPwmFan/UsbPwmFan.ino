@@ -1,40 +1,44 @@
 //
-// Sketch entry point
+// Sketch entry point.
+//
+// RP2040 port of the usb-pwm-fan firmware. Open this sketch folder directly
+// in the Arduino IDE. You will need:
+//   - Board package "Raspberry Pi Pico/RP2040" by Earle F. Philhower, III
+//     (install via Boards Manager, board URL:
+//     https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json)
+//   - Board: "Waveshare RP2040-Zero" (or "Generic RP2040" for other boards)
+//   - Tools > USB Stack: "Adafruit TinyUSB"
+//   - Library "Adafruit NeoPixel" (only if STATUS_LED_IS_NEOPIXEL is 1 in
+//     Config.h, which is the default, matching the RP2040-Zero board)
+//
+// See ../README.md for wiring and build/upload instructions.
 //
 
 #include <Arduino.h>
+#include <hardware/watchdog.h>
 
-#include "UsbPwmDevice.h"
+#include "Config.h"
+#include "FanController.h"
+#include "UsbFanInterface.h"
 
-#include "USBCore.h"
-
-#include <avr/sleep.h>
-#include <avr/wdt.h>
-
-// Define to wait ~5 seconds at start for USB serial to connect
-//#define SERIAL_CONNECT_WAIT
-
-// Define to engage the bootloader on unexpected watchdog reboot; this is a
-// failsafe for development and should not be needed in released firmware
-//#define BOOTLOAD_ON_WATCHDOG
-
-// Work around missing general purpose LED output on Micro Pro, use the "TX"
-// LED instead. This will fight with the USB core code over the state of that
-// LED, but this is the best we can do without replacing the pins_arduino.h
-// file for that board.
-#ifdef ALT_LED_BUILTIN
-#undef LED_BUILTIN
-#define LED_BUILTIN ALT_LED_BUILTIN
+#if STATUS_LED_IS_NEOPIXEL
+#include <Adafruit_NeoPixel.h>
+static Adafruit_NeoPixel statusPixel(1, NEOPIXEL_LED_PIN, NEO_GRB + NEO_KHZ800);
 #endif
 
-// And of course that LED has to be inverted, too...
-#ifdef LED_INVERTED
-#define LED_ON LOW
-#define LED_OFF HIGH
+static void ledSet(bool on)
+{
+#if STATUS_LED_IS_NEOPIXEL
+    if (on) {
+        statusPixel.setPixelColor(0, statusPixel.Color(NEOPIXEL_LED_R, NEOPIXEL_LED_G, NEOPIXEL_LED_B));
+    } else {
+        statusPixel.setPixelColor(0, 0);
+    }
+    statusPixel.show();
 #else
-#define LED_ON HIGH
-#define LED_OFF LOW
+    digitalWrite(STATUS_LED_PIN, on ? HIGH : LOW);
 #endif
+}
 
 #define STATE_IDLE 0
 #define STATE_READ_REGISTER 1
@@ -46,49 +50,25 @@ static int command_register;
 static long command_value;
 static bool command_hex_mode;
 
-static int command_buffer_length;
-static uint8_t command_buffer[20];
-
-static int sendToBuffer(uint8_t flags, const void* data, int length)
-{
-    if (length > (int)sizeof(command_buffer)) {
-        length = sizeof(command_buffer);
-    }
-
-    if (flags & TRANSFER_PGM) {
-        memcpy_P(command_buffer, data, length);
-    } else {
-        memcpy(command_buffer, data, length);
-    }
-    command_buffer_length = length;
-
-    return length;
-}
-
 static void serialChar(char c)
 {
     if (c == '\n' || c == '\r') {
         Serial.println();
         if (command_state == STATE_READ_REGISTER && command_register >= 0) {
-            cli();
-            bool rv = TheUsbPwmDevice.readRegister(command_register, sendToBuffer);
-            sei();
-            if (rv) {
-                if (command_register == 0xf8) {
-                    for (uint8_t i = 0; i < command_buffer_length; i++) {
-                        Serial.write(command_buffer[i]);
-                    }
+            uint16_t len = 0;
+            const void* data = TheFanController.readRegister(command_register, &len);
+            if (data) {
+                if (command_register == REGISTER_SERIAL_NUMBER) {
+                    Serial.write((const uint8_t*)data, len);
                     Serial.println();
                 } else {
-                    Serial.println(*(uint16_t*)command_buffer);
+                    Serial.println(*(const uint16_t*)data);
                 }
             } else {
                 Serial.println(F("READ ERROR"));
             }
         } else if (command_state == STATE_WRITE_VALUE && command_value >= 0) {
-            cli();
-            bool rv = TheUsbPwmDevice.writeRegister(command_register, command_value);
-            sei();
+            bool rv = TheFanController.writeRegister(command_register, command_value);
             if (!rv) {
                 Serial.println(F("WRITE ERROR"));
             }
@@ -118,10 +98,10 @@ static void serialChar(char c)
         command_register = -1;
         command_value = -1;
         command_hex_mode = false;
-    } else if (command_state == STATE_READ_REGISTER || 
+    } else if (command_state == STATE_READ_REGISTER ||
                command_state == STATE_WRITE_REGISTER ||
                command_state == STATE_WRITE_VALUE) {
-        // Convert to upper case
+        // Convert to lower case
         c |= 0x20;
 
         long digits = command_state == STATE_WRITE_VALUE ? command_value : command_register;
@@ -174,45 +154,18 @@ static void serialChar(char c)
 
 void setup()
 {
-#ifdef BOOTLOAD_ON_WATCHDOG
-    *(volatile uint16_t *)(RAMEND-1) = MAGIC_KEY;
-    *(volatile uint16_t *)MAGIC_KEY_POS = MAGIC_KEY;
+    watchdog_enable(2000, true);
+
+#if STATUS_LED_IS_NEOPIXEL
+    statusPixel.begin();
+#else
+    pinMode(STATUS_LED_PIN, OUTPUT);
 #endif
-    wdt_enable(WDTO_2S);
-
-    PORTB = 0;
-
-    pinMode(LED_BUILTIN, OUTPUT);
-    pinMode(9, OUTPUT);
-    pinMode(10, OUTPUT);
-    pinMode(11, OUTPUT);
-    pinMode(2, INPUT_PULLUP);
-    pinMode(3, INPUT_PULLUP);
-    pinMode(16, INPUT_PULLUP);
-
-    // Power off unneeded hardware units
-    ADCSRA = 0;
-    ACSR = 0b10000000;
-    PRR0 = 0b10000101;
-    PRR1 = 0b00011001;
-    DIDR1 = 0b00000001;
-    DIDR0 = 0b11110011;
-    DIDR2 = 0b00111111;
 
     Serial.begin(115200);
 
-#ifdef SERIAL_CONNECT_WAIT
-    int wait_count = 0;
-    while (!Serial && wait_count++ < 50) {
-        delay(100);
-        if ((WDTCSR & 0b00100111) != WDTO_120MS) {
-            wdt_enable(WDTO_2S);
-        }
-    }
-    Serial.println(F("PWM Fan start"));
-#endif
-
-    TheUsbPwmDevice.begin();
+    TheFanController.begin();
+    TheUsbFanInterface.begin();
 }
 
 static bool blink_state;
@@ -222,33 +175,31 @@ static unsigned long stall_time;
 void loop()
 {
     unsigned long now = millis();
-    uint8_t mode = TheUsbPwmDevice.getLedMode();
+    uint8_t mode = TheFanController.ledMode();
     if (mode == LED_MODE_AUTO) {
-        bool stalled = TheUsbPwmDevice.checkStall();
+        bool stalled = TheFanController.checkStall();
         if (stalled) {
             if (stall_time == 0) {
                 stall_time = now;
             }
             // Allow 1 sec for tachometer start up
             stalled = (now - stall_time > 1000);
-        }
-        if (stalled) {
-            mode = LED_MODE_BLINK;
         } else {
-            mode = LED_MODE_OFF;
+            stall_time = 0;
         }
+        mode = stalled ? LED_MODE_BLINK : LED_MODE_OFF;
     }
     if (mode == LED_MODE_ON) {
-        digitalWrite(LED_BUILTIN, LED_ON);
+        ledSet(true);
     } else if (mode == LED_MODE_OFF) {
-        digitalWrite(LED_BUILTIN, LED_OFF);
+        ledSet(false);
     } else if (mode == LED_MODE_BLINK) {
         if (now > next_blink) {
             if (blink_state) {
-                digitalWrite(LED_BUILTIN, LED_OFF);
+                ledSet(false);
                 next_blink += 140;
             } else {
-                digitalWrite(LED_BUILTIN, LED_ON);
+                ledSet(true);
                 next_blink += 10;
             }
             blink_state = !blink_state;
@@ -259,14 +210,5 @@ void loop()
         serialChar((char)Serial.read());
     }
 
-    // WDTO_120MS is what the CDC driver uses to initiate reboot, so don't
-    // interfere with that.
-    if ((WDTCSR & 0b00100111) != WDTO_120MS) {
-        // Note that wdt.h implies wdt_reset() is the right way to inform
-        // watchdog things are OK, but that just seems to disable it?
-        wdt_enable(WDTO_2S);
-    }
-
-    // Idle the CPU until next interrupt
-    sleep_mode();
+    watchdog_update();
 }
